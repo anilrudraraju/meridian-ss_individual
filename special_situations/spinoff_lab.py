@@ -701,6 +701,15 @@ def _tab_research_chat() -> None:
     st.caption("Ask questions about the indexed company — answers grounded in SEC filings and research.")
 
     rag = st.session_state.get("rag_system")
+    if rag is None:
+        try:
+            from core.rag import RAGSystem
+            rag = RAGSystem(model="gpt-4o")
+            if rag.count() > 0:
+                st.session_state.rag_system = rag
+        except Exception:
+            rag = None
+
     rag_count = rag.count() if rag else 0
     xbrl_tickers = list(st.session_state.get("xbrl_by_ticker", {}).keys())
 
@@ -709,8 +718,8 @@ def _tab_research_chat() -> None:
         st.success(f"✅ {rag_count} chunks indexed · **{ticker_str}** — chat is grounded in your research data.")
     else:
         st.warning(
-            "No filings indexed yet. Go to **Layer 3 — Document RAG**, fetch the LION 10-K from EDGAR, "
-            "then return here to chat."
+            "No filings indexed yet. Click **📥 Index LION 10-K** in the IC Debate tab, "
+            "or go to **Layer 3 — Document RAG** to fetch from EDGAR."
         )
         return
 
@@ -820,25 +829,88 @@ def _tab_ic_debate() -> None:
         else:
             st.caption(f"No saved thesis for {selected_ticker}. Enter your proposal below.")
 
-    # RAG status
+    # RAG status — re-instantiate from persisted ChromaDB if session state was cleared
     rag = st.session_state.get("rag_system")
+    if rag is None:
+        try:
+            from core.rag import RAGSystem
+            rag = RAGSystem(model="gpt-4o")
+            if rag.count() > 0:
+                st.session_state.rag_system = rag
+        except Exception:
+            rag = None
+
     rag_count = rag.count() if rag else 0
     xbrl_by_ticker = st.session_state.get("xbrl_by_ticker", {})
     indexed_tickers = list(xbrl_by_ticker.keys())
 
-    if rag_count > 0:
-        st.success(
-            f"✅ {rag_count} chunks indexed"
-            + (f" · **{', '.join(indexed_tickers)}**" if indexed_tickers else "")
-            + " — committee will cite filing evidence in their arguments."
-        )
-    else:
-        st.info("💡 No filings indexed. Go to Layer 3 to index LION filings for a grounded debate. Committee can still debate from the thesis text.")
+    col_rag, col_idx = st.columns([3, 1])
+    with col_rag:
+        if rag_count > 0:
+            st.success(
+                f"✅ {rag_count} chunks indexed"
+                + (f" · **{', '.join(indexed_tickers)}**" if indexed_tickers else "")
+                + " — committee will cite filing evidence in their arguments."
+            )
+        else:
+            st.warning("No filings indexed — committee will debate from proposal text only.")
+
+    with col_idx:
+        if st.button("📥 Index LION 10-K", key="ic_index_lion", use_container_width=True):
+            st.session_state["ic_trigger_index"] = True
+
+    if st.session_state.get("ic_trigger_index"):
+        st.session_state.pop("ic_trigger_index", None)
+        with st.spinner("Fetching LION 10-K from EDGAR and indexing..."):
+            try:
+                from core.edgar import fetch_edgar_filing, fetch_xbrl_facts
+                from core.rag import RAGSystem, DocumentProcessor
+
+                ok, text, desc, cik, company = fetch_edgar_filing("LION", form_type="10-K")
+                if not ok or not text:
+                    st.error(f"EDGAR fetch failed: {desc}")
+                else:
+                    if rag is None or rag_count == 0:
+                        rag = RAGSystem(model="gpt-4o")
+                        rag.clear()
+                    processor = DocumentProcessor(chunk_size=2000, chunk_overlap=400)
+                    chunks = processor.process_filing(
+                        source=desc, company=company, ticker="LION",
+                        cik=cik, form_type="10-K", fiscal_year="2024", text=text,
+                    )
+                    rag.index_documents(chunks)
+                    st.session_state.rag_system = rag
+
+                    ok2, facts, _ = fetch_xbrl_facts("LION")
+                    if ok2:
+                        xbrl = st.session_state.get("xbrl_by_ticker", {})
+                        xbrl["LION"] = facts
+                        st.session_state.xbrl_by_ticker = xbrl
+
+                    st.success(f"✅ Indexed {rag.count()} chunks from {desc}")
+                    st.rerun()
+            except Exception as e:
+                st.error(f"Indexing error: {e}")
 
     st.divider()
 
-    # Auto-fill proposal from thesis tracker
-    default_proposal = ""
+    # Default LION proposal with specific numbers so debate is grounded even without RAG
+    _LION_DEFAULT = (
+        "Spinoff: LION (Lionsgate Studios)\n\n"
+        "Thesis: Lionsgate spun off its studio business (LION) from its cable network (Starz) in May 2024. "
+        "LION trades at ~7x EV/EBITDA vs. major studio peers at 12-15x, implying ~50% upside to fair value. "
+        "Forced selling dynamic: Starz shareholders — income-oriented cable investors — received LION shares "
+        "they did not want and are selling indiscriminately. Estimated $300-400M of forced selling over 30-60 days.\n\n"
+        "Business quality: Lionsgate has a 17,000-title library including John Wick, Hunger Games, and Twilight. "
+        "Content licensing generates recurring FCF. Management owns ~8% of LION post-spin.\n\n"
+        "Key risks: High content capex, streaming transition uncertainty, leverage (~4x net debt/EBITDA), "
+        "and no dividend to attract income investors back.\n\n"
+        "Primary Catalyst: Forced selling exhaustion + potential M&A interest from larger studios (Apple, Amazon).\n"
+        "Target Price: $12-15 (12-month)"
+    )
+
+    # Auto-fill from thesis tracker if available, otherwise use LION default
+    default_proposal = _LION_DEFAULT
     if thesis:
         default_proposal = (
             f"Spinoff: {selected_ticker}\n\n"
@@ -850,12 +922,8 @@ def _tab_ic_debate() -> None:
     proposal_text = st.text_area(
         "Investment proposal for the committee",
         value=default_proposal,
-        height=160,
+        height=200,
         key="ic_debate_proposal",
-        placeholder=(
-            "Describe the LION spinoff thesis — e.g. spun off from [Parent], trades at [X]x EV/EBIT, "
-            "[Y] index funds forced to sell, management holds [Z]% equity..."
-        ),
     )
 
     run_debate = st.button(
